@@ -22,6 +22,7 @@ class AttackGesture(Gesture):
         self.tracker = PalmTracker(dead_zone=0.025, max_velocity=1.5)
 
     def process(self, landmarks, **context):
+        was_pinching = self._was_pinching
         distance = thumb_index_distance(landmarks) if landmarks else float("inf")
         if self._was_pinching:
             pinching = distance <= self.pinch_release_threshold
@@ -35,7 +36,12 @@ class AttackGesture(Gesture):
             if pinching:
                 self._pinch_candidate_frames = 0
 
-        clicked = pinching and not self._was_pinching
+        action = None
+        if pinching and not was_pinching:
+            action = "left_down"
+        elif was_pinching and not pinching:
+            action = "left_up"
+
         self._was_pinching = pinching
         self.activate() if pinching else self.deactivate()
         if pinching:
@@ -45,11 +51,24 @@ class AttackGesture(Gesture):
             return GestureResult(
                 self.identifier,
                 True,
-                "left_click" if clicked else "move_cursor",
-                {"vx": vx, "vy": vy},
+                action or "move_cursor",
+                {
+                    "vx": vx,
+                    "vy": vy,
+                    "pinch_candidate": True,
+                    "pinch_distance": distance,
+                },
             )
         self.tracker.reset()
-        return GestureResult(self.identifier, False)
+        return GestureResult(
+            self.identifier,
+            False,
+            action,
+            data={
+                "pinch_candidate": distance <= self.pinch_start_threshold,
+                "pinch_distance": distance,
+            },
+        )
 
     def reset(self):
         super().reset()

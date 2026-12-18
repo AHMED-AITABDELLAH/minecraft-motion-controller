@@ -3,7 +3,10 @@
 from gestures.lefthand import (
     CameraMovementGesture, FistGesture, JumpGesture, OpenPalmGesture, SneakGesture,
 )
-from gestures.righthand import AttackGesture, BlockGesture, InteractGesture
+from gestures.righthand import (
+    AttackGesture, BlockGesture, DropItemGesture, InteractGesture,
+    NextHotbarGesture, PreviousHotbarGesture,
+)
 from gestures.common.inventory_toggle import InventoryToggleGesture
 
 
@@ -37,7 +40,9 @@ def create_default_catalog():
     return GestureCatalog((
         CameraMovementGesture(), OpenPalmGesture(), FistGesture(),
         JumpGesture(), SneakGesture(),
-        AttackGesture(), InteractGesture(), BlockGesture(), InventoryToggleGesture(),
+        AttackGesture(), InteractGesture(), BlockGesture(),
+        NextHotbarGesture(), DropItemGesture(), PreviousHotbarGesture(),
+        InventoryToggleGesture(),
     ))
 
 
