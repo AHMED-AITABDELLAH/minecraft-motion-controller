@@ -9,6 +9,7 @@ from vision.camera import Camera
 from vision.hand_detector import HandDetector
 from control.minecraft_controller import MinecraftController
 from gestures.catalog import create_default_catalog
+from gestures.common.hand_utils import thumb_index_distance
 
 
 MODEL_PATH = (
@@ -18,7 +19,15 @@ MODEL_PATH = (
 )
 
 
-def draw_status(frame, control_enabled, hand_status, movement):
+def draw_status(
+    frame,
+    control_enabled,
+    hand_status,
+    movement,
+    right_gesture="NONE",
+    right_action="NONE",
+    right_activation="IDLE",
+):
     height, width = frame.shape[:2]
 
     overlay = frame.copy()
@@ -26,7 +35,7 @@ def draw_status(frame, control_enabled, hand_status, movement):
     cv2.rectangle(
         overlay,
         (10, 10),
-        (width - 10, 125),
+        (width - 10, 157),
         (20, 20, 25),
         -1,
     )
@@ -81,7 +90,18 @@ def draw_status(frame, control_enabled, hand_status, movement):
 
     cv2.putText(
         frame,
-        "F8: Toggle control | ESC: Exit",
+        f"RIGHT: {right_gesture} | ACTION: {right_action} | {right_activation}",
+        (25, 145),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (0, 220, 220),
+        1,
+        cv2.LINE_AA,
+    )
+
+    cv2.putText(
+        frame,
+        "F8: Control | F9: GUI cursor | ESC: Close GUI / Exit",
         (width - 300, height - 20),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.5,
@@ -89,6 +109,48 @@ def draw_status(frame, control_enabled, hand_status, movement):
         1,
         cv2.LINE_AA,
     )
+
+
+def dispatch_right_action(controller, action, gui_open):
+    """Route a one-shot right-hand intent according to the current mode."""
+    if action == "interact":
+        if gui_open:
+            controller.click("left", shift=True)
+            return "QUICK MOVE"
+        controller.click("right")
+        return "RIGHT CLICK"
+
+    if action == "next_hotbar":
+        if gui_open:
+            controller.move_inventory_cursor(1)
+            return "NEXT GUI SLOT"
+        controller.scroll_hotbar(1)
+        return "NEXT HOTBAR SLOT"
+
+    if action == "previous_hotbar":
+        if gui_open:
+            return None
+        controller.scroll_hotbar(-1)
+        return "PREVIOUS HOTBAR SLOT"
+
+    if action == "drop_item":
+        controller.tap_key("q")
+        return "DROP ONE"
+
+    if action == "drop_stack":
+        controller.tap_combo(("ctrl", "q"))
+        return "DROP STACK"
+
+    return None
+
+
+def apply_pinch_button_action(controller, action):
+    """Translate pinch state edges into held left-button state changes."""
+    if action == "left_down":
+        return controller.set_mouse_button("left", True)
+    if action == "left_up":
+        return controller.set_mouse_button("left", False)
+    return False
 
 
 def main():
@@ -109,11 +171,35 @@ def main():
     )
     right_pinch_gesture = gesture_catalog.get("right.pinch_select", hand="Right")
     right_fist_gesture = gesture_catalog.get("right.block_place", hand="Right")
+    right_previous_slot_gesture = gesture_catalog.get(
+        "right.previous_hotbar", hand="Right"
+    )
+    right_action_gestures = tuple(
+        gesture_catalog.get(identifier, hand="Right")
+        for identifier in (
+            "right.interact",
+            "right.next_hotbar",
+            "right.drop_item",
+            "right.previous_hotbar",
+        )
+    )
+    gui_action_gestures = tuple(
+        gesture_catalog.get(identifier, hand="Right")
+        for identifier in (
+            "right.interact",
+            "right.next_hotbar",
+            "right.drop_item",
+        )
+    )
     inventory_toggle_gesture = gesture_catalog.get("common.inventory_toggle")
 
     control_state = {"enabled": False}
     inventory_state = {"open": False}
+    gui_mode = {"manual": False}
+    last_gui_mode = {"open": False}
     running = {"value": True}
+    right_fist_transition_guard = {"frames": 0}
+    right_pinch_transition_guard = {"frames": 0}
 
     try:
         camera = Camera(
@@ -144,9 +230,12 @@ def main():
 
                 for gesture in gesture_catalog:
                     gesture.reset()
+                right_fist_transition_guard["frames"] = 0
+                right_pinch_transition_guard["frames"] = 0
 
                 if not control_state["enabled"]:
                     controller.release_all_keys()
+                    controller.release_all_buttons()
 
                 if not control_state["enabled"] and inventory_state["open"]:
                     controller.tap_key("e")
@@ -157,7 +246,35 @@ def main():
                     "ON" if control_state["enabled"] else "OFF",
                 )
 
+            elif key == keyboard.Key.f9:
+                if not control_state["enabled"] and not gui_mode["manual"]:
+                    print("Enable control with F8 before toggling GUI cursor mode.")
+                    return
+                gui_mode["manual"] = not gui_mode["manual"]
+                controller.release_all_buttons()
+                controller.release_all_keys()
+                controller.set_velocity(0.0, 0.0)
+                for gesture in gesture_catalog:
+                    gesture.reset()
+                right_fist_transition_guard["frames"] = 0
+                right_pinch_transition_guard["frames"] = 0
+                print(
+                    "GUI cursor mode:",
+                    "ON - press ESC to close the GUI, or F9 to leave cursor mode"
+                    if gui_mode["manual"] else "OFF",
+                )
+
             elif key == keyboard.Key.esc:
+                if inventory_state["open"] or gui_mode["manual"]:
+                    inventory_state["open"] = False
+                    gui_mode["manual"] = False
+                    controller.release_all_buttons()
+                    controller.release_all_keys()
+                    controller.set_velocity(0.0, 0.0)
+                    for gesture in gesture_catalog:
+                        gesture.reset()
+                    print("GUI closed; press ESC again to exit the controller.")
+                    return
                 running["value"] = False
                 return False
 
@@ -171,7 +288,8 @@ def main():
 
         print("Minecraft Motion Controller started.")
         print("F8: Enable/disable mouse control")
-        print("ESC: Exit")
+        print("F9: Toggle cursor mode for chest/container screens")
+        print("ESC: Close an active GUI, or press ESC again to exit")
 
         while running["value"]:
             # 1. Read camera frame.
@@ -188,6 +306,10 @@ def main():
 
             hand_status = "NO LEFT HAND"
             movement = "STOPPED"
+            right_gesture_label = "NONE"
+            right_action_label = "NONE"
+            right_activation = "IDLE"
+            right_pose_blocks_fist = False
 
             left_hand = None
             right_detected = False
@@ -216,50 +338,210 @@ def main():
                 inventory_state["open"] = not inventory_state["open"]
                 inventory_changed = True
                 controller.tap_key("e")
+                controller.release_all_buttons()
                 controller.set_key_held("w", False)
                 controller.set_key_held("shift", False)
                 camera_movement_gesture.reset()
                 right_pinch_gesture.reset()
                 right_fist_gesture.reset()
+                right_pinch_transition_guard["frames"] = 0
                 controller.set_velocity(0.0, 0.0)
 
+            gui_open = inventory_state["open"] or gui_mode["manual"]
+            if gui_open != last_gui_mode["open"]:
+                controller.release_all_buttons()
+                controller.set_key_held("w", False)
+                controller.set_key_held("shift", False)
+                controller.set_velocity(0.0, 0.0)
+                right_fist_transition_guard["frames"] = 3
+                right_pinch_transition_guard["frames"] = 0
+                right_pinch_gesture.reset()
+                right_fist_gesture.reset()
+                camera_movement_gesture.reset()
+                for gesture in right_action_gestures:
+                    gesture.reset()
+                last_gui_mode["open"] = gui_open
+
+            # Route right-hand gestures by mode. Pinch controls the cursor in
+            # the prayer inventory and in a manually selected container GUI.
+            if (
+                control_state["enabled"]
+                and right_hand is not None
+                and not inventory_changed
+                and not inventory_toggle_gesture.is_active
+            ):
+                active_action_gestures = (
+                    gui_action_gestures
+                    if gui_open
+                    else right_action_gestures
+                )
+                for gesture in right_action_gestures:
+                    if gesture not in active_action_gestures:
+                        gesture.reset()
+                action_results = [
+                    gesture.process(right_hand, timestamp=time.monotonic())
+                    for gesture in active_action_gestures
+                ]
+                if any(result.data.get("released") for result in action_results):
+                    right_fist_transition_guard["frames"] = 3
+                right_pose_blocks_fist = any(
+                    result.active or result.data.get("candidate")
+                    for result in action_results
+                )
+
+                if gui_open:
+                    # The former previous-slot pose has no inventory action;
+                    # keep it from falling through to the loose-fist right-click.
+                    if right_previous_slot_gesture.matches(right_hand):
+                        right_pose_blocks_fist = True
+                        right_gesture_label = "THUMB + INDEX"
+                        right_action_label = "NO ACTION IN INVENTORY"
+                        right_activation = "IGNORED"
+                else:
+                    pinch_distance = thumb_index_distance(right_hand)
+                    pinch_pose = pinch_distance <= right_pinch_gesture.pinch_start_threshold
+                    if pinch_pose:
+                        right_pinch_transition_guard["frames"] = 3
+                    pinch_transition = right_pinch_transition_guard["frames"] > 0
+                    if not pinch_pose and pinch_transition:
+                        right_pinch_transition_guard["frames"] -= 1
+                    right_pose_blocks_fist = right_pose_blocks_fist or pinch_pose or pinch_transition
+
+                if right_fist_transition_guard["frames"] > 0:
+                    right_pose_blocks_fist = True
+                    right_fist_transition_guard["frames"] -= 1
+
+                labels = {
+                    "right.interact": "INTERACT",
+                    "right.next_hotbar": "NEXT SLOT",
+                    "right.drop_item": "DROP ITEM",
+                    "right.previous_hotbar": "PREVIOUS SLOT",
+                }
+                shown = next(
+                    (
+                        (gesture, result)
+                        for gesture, result in zip(active_action_gestures, action_results)
+                        if result.active or result.data.get("candidate")
+                    ),
+                    None,
+                )
+                if shown:
+                    gesture, result = shown
+                    right_gesture_label = labels[gesture.identifier]
+                    if gesture.identifier == "right.interact":
+                        right_action_label = "QUICK MOVE" if gui_open else "RIGHT CLICK"
+                    elif gesture.identifier == "right.next_hotbar":
+                        right_action_label = "NEXT GUI SLOT" if gui_open else "NEXT HOTBAR SLOT"
+                    elif gesture.identifier == "right.drop_item":
+                        right_action_label = "DROP ONE / HOLD FOR STACK"
+                    else:
+                        right_action_label = "SCROLL PREVIOUS"
+                    if result.active:
+                        right_activation = "ACTIVE"
+                    else:
+                        right_activation = (
+                            f"ARMING {result.data['candidate_frames']}/"
+                            f"{result.data['activate_frames']}"
+                        )
+
+                for gesture, result in zip(active_action_gestures, action_results):
+                    if result.action:
+                        right_action_label = dispatch_right_action(
+                            controller,
+                            result.action,
+                            gui_open,
+                        ) or "NO ACTION IN INVENTORY"
+                        right_gesture_label = labels[gesture.identifier]
+            else:
+                if (
+                    control_state["enabled"]
+                    and right_hand is None
+                    and not gui_open
+                    and any(
+                        gesture.is_active or gesture.has_candidate
+                        for gesture in right_action_gestures
+                    )
+                ):
+                    right_fist_transition_guard["frames"] = 3
+                for gesture in right_action_gestures:
+                    gesture.reset(
+                        preserve_cooldown=(
+                            control_state["enabled"]
+                            and right_hand is None
+                            and not gui_open
+                        )
+                    )
+
             # 6. Only an open physical left hand controls movement.
-            if inventory_state["open"]:
-                # Inventory mode reserves mouse movement and clicks for the right hand.
+            if gui_open:
+                # Every GUI uses the same right-hand cursor and pinch drag path.
                 controller.set_key_held("w", False)
                 controller.set_key_held("shift", False)
                 camera_movement_gesture.reset()
-                if right_hand is not None and not inventory_changed:
+                if (
+                    control_state["enabled"]
+                    and right_hand is not None
+                    and not inventory_changed
+                ):
                     right_results = {
                         gesture.identifier: gesture.process(
                             right_hand,
                             timestamp=time.monotonic(),
                         )
-                        for gesture in right_gestures
+                        for gesture in (right_pinch_gesture, right_fist_gesture)
                     }
                     pinch_result = right_results[right_pinch_gesture.identifier]
                     fist_result = right_results[right_fist_gesture.identifier]
-                    if control_state["enabled"]:
-                        if pinch_result.active:
+                    pinch_pose = (
+                        pinch_result.active
+                        or pinch_result.data.get("pinch_candidate", False)
+                    )
+                    if pinch_pose:
+                        right_pinch_transition_guard["frames"] = 3
+                    pinch_transition = right_pinch_transition_guard["frames"] > 0
+                    if not pinch_pose and pinch_transition:
+                        right_pinch_transition_guard["frames"] -= 1
+                    apply_pinch_button_action(controller, pinch_result.action)
+
+                    if pinch_result.active:
+                        right_gesture_label = "PINCH DRAG"
+                        right_action_label = (
+                            "LEFT DOWN"
+                            if pinch_result.action == "left_down"
+                            else "DRAG / CURSOR MOVE"
+                        )
+                        right_activation = "ACTIVE"
+                        right_fist_gesture.reset()
+                        controller.set_velocity(
+                            pinch_result.data["vx"],
+                            pinch_result.data["vy"],
+                        )
+                    elif (
+                        fist_result.action == "right_click"
+                        and not pinch_transition
+                        and not right_pose_blocks_fist
+                    ):
+                        right_gesture_label = "FIST"
+                        right_action_label = "RIGHT CLICK"
+                        right_activation = "ACTIVE"
+                        controller.set_velocity(0.0, 0.0)
+                        controller.click("right")
+                    else:
+                        if pinch_transition or right_pose_blocks_fist:
                             right_fist_gesture.reset()
-                            controller.set_velocity(
-                                pinch_result.data["vx"],
-                                pinch_result.data["vy"],
-                            )
-                            if pinch_result.action == "left_click":
-                                controller.click("left")
-                        elif fist_result.action == "right_click":
-                            controller.set_velocity(0.0, 0.0)
-                            controller.click("right")
-                        else:
-                            controller.set_velocity(0.0, 0.0)
-                    hand_status = "INVENTORY - RIGHT HAND CURSOR"
+                        controller.set_velocity(0.0, 0.0)
+                    hand_status = "GUI - RIGHT HAND CURSOR"
                     movement = "CURSOR ACTIVE" if pinch_result.active else "STOPPED"
                 else:
-                    for gesture in right_gestures:
-                        gesture.reset()
+                    right_pinch_gesture.reset()
+                    right_fist_gesture.reset()
+                    controller.release_all_buttons()
                     controller.set_velocity(0.0, 0.0)
-                    hand_status = "INVENTORY - NO RIGHT HAND"
+                    hand_status = (
+                        "GUI - CONTROL OFF"
+                        if not control_state["enabled"]
+                        else "GUI - NO RIGHT HAND"
+                    )
                     movement = "STOPPED"
 
             elif inventory_toggle_gesture.is_active:
@@ -353,7 +635,11 @@ def main():
             # A right-fist transition right-clicks in gameplay, placing a held block.
             # During the prayer pose, keep the gesture state synchronized but suppress
             # the click so entering or leaving inventory cannot place a block.
-            if not inventory_state["open"] and right_hand is not None:
+            if (
+                not gui_open
+                and right_hand is not None
+                and not right_pose_blocks_fist
+            ):
                 right_click_result = right_fist_gesture.process(right_hand)
                 if (
                     control_state["enabled"]
@@ -361,7 +647,10 @@ def main():
                     and right_click_result.action == "right_click"
                 ):
                     controller.click("right")
-            elif not inventory_state["open"]:
+                    right_gesture_label = "FIST"
+                    right_action_label = "RIGHT CLICK"
+                    right_activation = "ACTIVE"
+            elif not gui_open:
                 right_fist_gesture.reset()
 
             # 7. Draw interface on the same mirrored frame.
@@ -370,6 +659,9 @@ def main():
                 control_state["enabled"],
                 hand_status,
                 movement,
+                right_gesture_label,
+                right_action_label,
+                right_activation,
             )
 
             cv2.imshow(
